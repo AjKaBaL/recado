@@ -36,7 +36,9 @@ pub async fn rodar(app: AppRef) {
         }
 
         if !app.pausado() {
-            if app.ia_ok() {
+            // Enquanto você espera uma resposta, a análise das conversas fica para depois:
+            // a IA roda neste computador e faria seu pedido esperar na fila.
+            if app.ia_ok() && !crate::comandos::pedido_em_andamento() {
                 analisar_pendentes(&app).await;
             }
             if app.envio_habilitado() {
@@ -105,11 +107,47 @@ async fn analisar_pendentes(app: &AppRef) {
 
 async fn lembretes(app: &AppRef) {
     let agora = agora();
+    let p = &app.cfg.prefixo_comando;
+    // Lembretes criados por você: avisam só na hora (sem o aviso da véspera).
+    let meus: Vec<(i64, String, i64, Option<String>)> = {
+        let c = app.banco.conexao();
+        let Ok(mut st) = c.prepare(
+            "SELECT id, descricao, prazo, repetir FROM itens
+             WHERE estado='pendente' AND tipo='lembrete' AND prazo IS NOT NULL AND lembrado<=1 AND prazo <= ?1",
+        ) else {
+            return;
+        };
+        st.query_map([agora], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    };
+    for (id, desc, prazo, repetir) in meus {
+        let repetir = repetir.unwrap_or_default();
+        let seguinte = crate::agenda::proxima(prazo, &repetir, agora);
+        let atraso = if agora - prazo > 600 { format!("\n(era para {})", data_curta(prazo)) } else { String::new() };
+        let depois = match seguinte {
+            Some(n) => format!("\n🔁 Próximo: {}", data_curta(n)),
+            None => String::new(),
+        };
+        let txt = format!("⏰ *Lembrete*: {desc}{atraso}{depois}\nPara adiar: {p}adiar {id} 10 (minutos) · {p}adiar {id} 1h");
+        if notificacao::avisar(app, &txt, false).await.is_ok() {
+            let c = app.banco.conexao();
+            let _ = match seguinte {
+                Some(n) => c.execute(
+                    "UPDATE itens SET prazo=?2, prazo_texto=?3, lembrado=0 WHERE id=?1",
+                    rusqlite::params![id, n, data_curta(n)],
+                ),
+                None => c.execute("UPDATE itens SET lembrado=2, estado='concluido' WHERE id=?1", [id]),
+            };
+        }
+    }
+
+    // Pendências que a IA achou nas conversas: avisa na véspera e quando o prazo passa.
     let itens: Vec<(i64, String, i64, i64, String)> = {
         let c = app.banco.conexao();
         let Ok(mut st) = c.prepare(
             "SELECT id, descricao, prazo, lembrado, chat FROM itens
-             WHERE estado='pendente' AND prazo IS NOT NULL
+             WHERE estado='pendente' AND tipo<>'lembrete' AND prazo IS NOT NULL
                AND ((lembrado=0 AND prazo - ?1 <= 86400) OR (lembrado<=1 AND prazo <= ?1))",
         ) else {
             return;
@@ -146,7 +184,12 @@ async fn resumo_diario(app: &AppRef) {
     }
     let a = app.clone();
     match tokio::task::spawn_blocking(move || resumos::resumo_do_dia(&a)).await {
-        Ok(Ok(txt)) => {
+        Ok(Ok(mut txt)) => {
+            // Junto com o resumo: o que está marcado para amanhã.
+            let agenda = crate::agenda::texto_agenda(app, 1);
+            if !agenda.starts_with("📅 Nada") {
+                txt.push_str(&format!("\n\n{agenda}"));
+            }
             if notificacao::enviar(app, &txt).await.is_ok() {
                 let _ = app.banco.definir_estado("ultimo_resumo_diario", &hoje);
             }

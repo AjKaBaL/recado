@@ -25,6 +25,7 @@ pub async fn rodar(app: AppRef) {
         .route("/api/conversas/buscar-antigas", post(buscar_antigas))
         .route("/api/conversas/buscar-tudo", post(buscar_tudo))
         .route("/api/conversas/parar-busca", post(parar_busca))
+        .route("/api/conversas/preencher-lacuna", post(preencher_lacuna))
         .route("/api/conversas/busca", get(situacao_busca))
         .route("/api/conversas/atualizar-nomes", post(atualizar_nomes))
         .route("/api/mensagens", get(mensagens))
@@ -39,6 +40,8 @@ pub async fn rodar(app: AppRef) {
         .route("/api/conversa-assistente", post(conversa_assistente))
         .route("/api/iniciar-com-windows", post(iniciar_com_windows))
         .route("/api/fechar", post(fechar))
+        .route("/api/comando", post(comando))
+        .route("/api/salvar-arquivos", post(salvar_arquivos))
         .route("/api/segundo-numero", post(segundo_numero))
         .layer(middleware::from_fn_with_state(porta, protecao))
         .with_state(app);
@@ -202,6 +205,75 @@ async fn buscar_antigas(State(app): State<AppRef>, Json(b): Json<BuscarAntigas>)
             erro(&e.to_string())
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Lacuna {
+    /// Início do buraco (segundos desde 1970): o que veio depois disso e antes das
+    /// mensagens novas é pedido de novo ao celular.
+    desde: i64,
+}
+
+/// Marca um buraco no histórico (a partir de `desde`) para ser preenchido aos poucos.
+async fn preencher_lacuna(State(app): State<AppRef>, Json(l): Json<Lacuna>) -> Response {
+    let _ = app.banco.definir_estado("lacuna_desde", &l.desde.to_string());
+    let n = preencher(&app).await;
+    (StatusCode::ACCEPTED, format!("{n} conversa(s)")).into_response()
+}
+
+/// Depois de restaurar uma cópia do banco, pede ao celular as mensagens do período que
+/// ficou faltando (estado `lacuna_desde`). O celular só manda o que vem ANTES de uma
+/// mensagem conhecida, então cada conversa é preenchida quando recebe a primeira
+/// mensagem nova; por isso isto roda de tempos em tempos (por 3 dias).
+pub async fn preencher(app: &AppRef) -> usize {
+    use std::time::Duration;
+    let Some(desde) = app.banco.estado("lacuna_desde").and_then(|s| s.parse::<i64>().ok()) else { return 0 };
+    if crate::app::agora() - desde > 4 * 86400 {
+        let _ = app.banco.remover_estado("lacuna_desde");
+        return 0;
+    }
+    if app.conexao().is_none() || !app.ler_estado().conectado {
+        return 0;
+    }
+    let feita = |jid: &str| app.banco.estado(&format!("lacuna_ok:{jid}")).as_deref() == Some(&desde.to_string());
+    let mut fila = app.banco.listar_conversas("").unwrap_or_default();
+    fila.retain(|c| c.monitorada && !feita(&c.jid) && app.banco.mais_antiga_depois(&c.jid, desde).is_some());
+    let total = fila.len();
+    if total == 0 {
+        return 0;
+    }
+    let app2 = app.clone();
+    let l = Lacuna { desde };
+    tokio::spawn(async move {
+        let antes = app2.banco.contadores().mensagens;
+        for c in fila {
+            let _ = app2.banco.definir_estado(&format!("lacuna_ok:{}", c.jid), &l.desde.to_string());
+            let mut anterior: Option<String> = None;
+            for _ in 0..20 {
+                let (Some(con), Some((id, de_mim, data))) = (app2.conexao(), app2.banco.mais_antiga_depois(&c.jid, l.desde)) else {
+                    break;
+                };
+                if anterior.as_deref() == Some(id.as_str()) {
+                    break; // nada novo chegou: o buraco desta conversa está fechado
+                }
+                anterior = Some(id.clone());
+                let pedido_em = crate::app::agora_ms();
+                if con.pedir_mensagens_antigas(&c.jid, &id, de_mim, data, 50).await.is_err() {
+                    break;
+                }
+                for _ in 0..(4 * 12) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if app2.historico_recebido.load(std::sync::atomic::Ordering::Relaxed) > pedido_em + 300 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        break;
+                    }
+                }
+            }
+        }
+        let depois = app2.banco.contadores().mensagens;
+        info!("Buraco do histórico: {} mensagens recuperadas em {total} conversa(s)", depois - antes);
+    });
+    total
 }
 
 /// Situação da busca completa (uma de cada vez), guardada em `estado`.
@@ -600,6 +672,134 @@ async fn segundo_numero(State(app): State<AppRef>, Json(l): Json<Ligar>) -> Stat
     app.mudou_segundo.notify_one();
     info!("Segundo número {} pelo painel", if l.ativar { "ligado" } else { "desligado" });
     StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct Comando {
+    texto: String,
+}
+
+#[derive(Deserialize)]
+struct PedidoSalvar {
+    pasta: String,
+    /// Cópias de cada arquivo (mesmo nome = mesmo arquivo; tenta uma por uma).
+    itens: Vec<ItemSalvar>,
+}
+
+#[derive(Deserialize, Clone)]
+struct ItemSalvar {
+    chat: String,
+    id: String,
+    /// Nome final na pasta (ex.: "2026-03-16 - Atividade NPJ.pdf").
+    salvar_como: String,
+}
+
+/// Salva numa pasta do usuário os arquivos pedidos (só deste computador). Para cada
+/// arquivo tenta todas as cópias; se nenhuma baixar, pede o reenvio da mais nova.
+/// Ao terminar, grava "resultado.txt" na pasta.
+async fn salvar_arquivos(State(app): State<AppRef>, Json(p): Json<PedidoSalvar>) -> StatusCode {
+    let Some(con) = app.conexao.read().ok().and_then(|c| c.clone()) else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let pasta = std::path::PathBuf::from(p.pasta.trim());
+    if !pasta.is_absolute() || std::fs::create_dir_all(&pasta).is_err() {
+        return StatusCode::BAD_REQUEST;
+    }
+    tokio::spawn(async move {
+        let mut grupos: Vec<(String, Vec<ItemSalvar>)> = Vec::new();
+        for it in p.itens {
+            match grupos.iter_mut().find(|(n, _)| *n == it.salvar_como) {
+                Some((_, v)) => v.push(it),
+                None => grupos.push((it.salvar_como.clone(), vec![it])),
+            }
+        }
+        // Pede ao celular os dados das cópias que ainda não temos.
+        for (_, v) in &grupos {
+            for it in v {
+                if app.banco.midia(&it.chat, &it.id).is_none() {
+                    crate::comandos::pedir_dados(&app, &con, &it.chat, &it.id).await;
+                }
+            }
+        }
+        let mut relatorio = Vec::new();
+        let total = grupos.len();
+        let mut ok = 0;
+        for (destino, copias) in grupos {
+            let mut motivo = String::from("nenhuma cópia tinha os dados do arquivo");
+            let mut salvo = false;
+            for it in &copias {
+                let proto = match app.banco.midia(&it.chat, &it.id) {
+                    Some(p) => p,
+                    None => match crate::comandos::esperar_dados(&app, &it.chat, &it.id, 8).await {
+                        Some(p) => p,
+                        None => continue,
+                    },
+                };
+                match con.baixar_documento(&proto).await {
+                    Ok(bytes) => {
+                        let nome: String = destino.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+                        if std::fs::write(pasta.join(&nome), &bytes).is_ok() {
+                            salvo = true;
+                            break;
+                        }
+                        motivo = "não consegui gravar na pasta".into();
+                    }
+                    Err(e) => motivo = e.to_string(),
+                }
+            }
+            // Nenhuma cópia baixou: pede o reenvio ao servidor (cópia mais nova com dados).
+            if !salvo {
+                for it in &copias {
+                    let Some(proto) = app.banco.midia(&it.chat, &it.id) else { continue };
+                    let (remetente, de_mim): (String, bool) = app
+                        .banco
+                        .conexao()
+                        .query_row("SELECT remetente, de_mim FROM mensagens WHERE chat=?1 AND id=?2", [&it.chat, &it.id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .unwrap_or_default();
+                    match con.preparar_documento(&it.chat, &it.id, &remetente, de_mim, &proto).await {
+                        Ok(novo) => {
+                            let _ = app.banco.guardar_midia(&it.chat, &it.id, &novo);
+                            if let Ok(bytes) = con.baixar_documento(&novo).await {
+                                let nome: String = destino.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+                                salvo = std::fs::write(pasta.join(&nome), &bytes).is_ok();
+                            }
+                        }
+                        Err(e) => motivo = e.to_string(),
+                    }
+                    break;
+                }
+            }
+            if salvo {
+                ok += 1;
+                relatorio.push(format!("OK    {destino}"));
+            } else {
+                relatorio.push(format!("FALTA {destino} — {motivo}"));
+            }
+            info!("Salvando arquivos: {ok} de {total} até agora");
+        }
+        let texto = format!("{ok} de {total} arquivos salvos.\n\n{}\n", relatorio.join("\n"));
+        let _ = std::fs::write(pasta.join("resultado.txt"), texto);
+        info!("Salvar arquivos terminou: {ok} de {total}");
+    });
+    StatusCode::ACCEPTED
+}
+
+/// Roda um comando como se o usuário tivesse escrito na conversa dele consigo mesmo
+/// (só deste computador). A resposta vai, como sempre, só para o próprio usuário.
+async fn comando(State(app): State<AppRef>, Json(c): Json<Comando>) -> StatusCode {
+    let texto = c.texto.trim().to_string();
+    if !texto.starts_with(&app.cfg.prefixo_comando) || texto.len() > 2000 {
+        return StatusCode::BAD_REQUEST;
+    }
+    let Some(con) = app.conexao.read().ok().and_then(|c| c.clone()) else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let chat = app.banco.estado("chat_proprio").unwrap_or_default();
+    info!("Comando enviado pelo painel");
+    tokio::spawn(crate::comandos::executar(app.clone(), con, chat, texto));
+    StatusCode::ACCEPTED
 }
 
 async fn fechar(State(app): State<AppRef>) -> StatusCode {

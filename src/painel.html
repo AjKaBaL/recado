@@ -266,8 +266,11 @@ async function carregarConversas() {
   $("n-contatos").textContent = "(" + contatos.length + ", lendo " + contatos.filter(c => c.monitorada).length + ")";
   $("n-grupos-bt").textContent = "(" + grupos.length + ")";
   $("n-contatos-bt").textContent = "(" + contatos.length + ")";
-  preencher($("lista-grupos"), grupos, false);
-  preencher($("lista-contatos"), contatos, true);
+  // As que o bot está lendo vêm primeiro; as desligadas vão para o fim (na mesma ordem
+  // de antes). Só reordena ao carregar: marcar/desmarcar não faz a linha pular de lugar.
+  const lidasPrimeiro = v => v.filter(c => c.monitorada).concat(v.filter(c => !c.monitorada));
+  preencher($("lista-grupos"), lidasPrimeiro(grupos), false);
+  preencher($("lista-contatos"), lidasPrimeiro(contatos), true);
 }
 // O WhatsApp às vezes guarda a mesma pessoa duas vezes (pelo número e por um código
 // "@lid"). Aqui as duas viram uma linha só; marcar "Ler" vale para as duas.

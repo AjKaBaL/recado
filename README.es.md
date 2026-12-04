@@ -16,6 +16,9 @@ que elijas, conecta temas entre días y te recuerda lo importante, escribiendo *
 - **Historial antiguo.** Pide a tu teléfono mensajes más antiguos, de 50 en 50, hasta el inicio del chat.
 - **Se adapta a tu PC.** Detecta la memoria RAM, la tarjeta gráfica NVIDIA y los núcleos del procesador, elige el modelo de IA adecuado y lo descarga con Ollama si falta.
 - **Segundo número (opcional).** Los mensajes enviados desde tu propia cuenta nunca hacen sonar el teléfono. Si vinculas un segundo número de WhatsApp, los avisos llegan desde él y el teléfono suena como en un chat normal.
+- **Pedidos en lenguaje normal.** Escribe `!` y lo que quieres ("mándame los archivos del grupo X", "recuérdame cada lunes a las 8 pagar el gimnasio", "¿qué hay que entregar esta semana en el grupo X?") y un pequeño agente local elige la acción correcta. Las preguntas de plazos listan los mensajes originales, sin que la IA los reescriba, para no inventar nada.
+- **Menú para pedidos vagos.** Si el pedido no está claro ("¿y el grupo X?"), responde con opciones numeradas y tú contestas solo con el número.
+- **Se repara solo.** Una copia de la base de datos por día; si el archivo se daña, vuelve a la copia más reciente y pide al teléfono los mensajes que faltan. Si WhatsApp desvincula el PC, se reinicia y muestra un código QR nuevo.
 - **Panel local sencillo** en `http://127.0.0.1:7878` e ícono junto al reloj. No queda ninguna ventana de consola abierta.
 
 ## Reglas de seguridad (incluidas)

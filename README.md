@@ -16,6 +16,9 @@ connects topics across days, and reminds you of what matters, writing **only to 
 - **Old history.** It can ask your phone for older messages, 50 at a time, back to the start of a chat.
 - **Adjusts to your PC.** It detects your RAM, NVIDIA GPU and CPU cores, picks a suitable AI model, and downloads that model through Ollama if it's missing.
 - **Optional second number.** Messages sent from your own account never make your phone ring. If you link a second WhatsApp number, alerts come from it, so your phone rings like any normal chat.
+- **Plain-language requests.** Write `!` plus what you want ("send me the files from group X", "remind me every Monday at 8am to pay the gym", "what is due this week in group X?") and a small local agent picks the right action. Deadline questions list the original messages instead of an AI rewrite, so nothing gets invented.
+- **Menu for vague requests.** If a request is unclear ("what about group X?"), it replies with numbered options and you answer with just the number.
+- **Self-healing.** One copy of the database per day; if the file is ever damaged it goes back to the latest copy and asks your phone for the missing messages. If WhatsApp unlinks the PC, it restarts and shows a new QR code.
 - **Minimal local panel** at `http://127.0.0.1:7878`, plus a tray icon next to the clock. There is no console window.
 
 ## Safety rules (built in)

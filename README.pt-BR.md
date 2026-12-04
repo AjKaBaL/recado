@@ -14,6 +14,9 @@ que você escolher, liga assuntos entre dias e te lembra do que importa, escreve
 - **Histórico antigo.** Pede ao seu celular mensagens mais antigas, de 50 em 50, até o começo da conversa.
 - **Se ajusta ao PC.** Descobre a memória, a placa de vídeo NVIDIA e os núcleos do processador, escolhe o modelo de IA certo e o baixa pelo Ollama se estiver faltando.
 - **Segundo número (opcional).** Mensagens que saem da sua própria conta nunca fazem o celular tocar. Se você vincular um segundo número de WhatsApp, os avisos chegam dele e o celular toca como numa conversa normal.
+- **Pedidos em linguagem normal.** Escreva `!` e o que quer ("me manda os arquivos do grupo X", "me lembra toda segunda às 8h de pagar a academia", "o que tem para entregar esta semana no grupo X?") e um pequeno agente local escolhe a ação certa. Perguntas de prazo listam as mensagens originais, sem a IA reescrever, para nada ser inventado.
+- **Menu para pedidos vagos.** Se o pedido não estiver claro ("e o grupo X?"), ele responde com opções numeradas e você responde só com o número.
+- **Conserta sozinho.** Uma cópia do banco por dia; se o arquivo se danificar, volta para a cópia mais recente e pede ao celular as mensagens que faltaram. Se o WhatsApp desvincular o PC, ele reinicia e mostra um QR Code novo.
 - **Painel local simples** em `http://127.0.0.1:7878` e ícone perto do relógio. Não fica nenhuma janela preta aberta.
 
 ## Regras de segurança (já embutidas)

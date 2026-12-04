@@ -53,6 +53,97 @@ impl ConexaoWa {
         grupo_autorizado: Option<&str>,
         texto: &str,
     ) -> Result<String> {
+        let texto = if texto.starts_with('🤖') { texto.to_string() } else { format!("🤖 {texto}") };
+        self.enviar_mensagem_ao_usuario(destino, grupo_autorizado, wa::Message::text(texto)).await
+    }
+
+    /// Manda de volta, SÓ para o usuário, um arquivo que chegou numa conversa
+    /// (mesma trava de destino de `enviar_ao_usuario`). Use `preparar_documento` antes.
+    pub async fn enviar_documento_ao_usuario(
+        &self,
+        destino: &str,
+        grupo_autorizado: Option<&str>,
+        proto: &[u8],
+    ) -> Result<String> {
+        let msg = mensagem_de_documento(proto)?;
+        self.enviar_mensagem_ao_usuario(destino, grupo_autorizado, msg).await
+    }
+
+    /// Confere se o arquivo ainda pode ser baixado. Se o servidor do WhatsApp já o
+    /// apagou, pede para ele ser enviado de novo ao servidor (o mesmo pedido que o
+    /// WhatsApp Web faz quando aparece "arquivo não disponível"): funciona se o seu
+    /// celular — ou o de quem mandou — ainda tiver o arquivo. Devolve os dados
+    /// (atualizados, se o endereço mudou).
+    ///
+    /// REGRA: o conteúdo do arquivo NUNCA é gravado (nem em disco, nem enviado a outro
+    /// servidor). Baixa só para a memória, para conferir que existe, e descarta na hora.
+    /// Baixa o conteúdo de um documento (usado só quando o próprio usuário pede, pelo
+    /// painel deste computador, para salvar arquivos numa pasta dele).
+    pub async fn baixar_documento(&self, proto: &[u8]) -> Result<Vec<u8>> {
+        use whatsapp_rust::buffa::Message as _;
+        let doc = wa::message::DocumentMessage::decode_from_slice(proto)
+            .map_err(|_| anyhow!("dados do arquivo ilegíveis"))?;
+        self.cliente.download(&doc).await.map_err(|_| anyhow!("o arquivo não está mais no servidor do WhatsApp"))
+    }
+
+    pub async fn preparar_documento(
+        &self,
+        chat: &str,
+        id: &str,
+        remetente: &str,
+        de_mim: bool,
+        proto: &[u8],
+    ) -> Result<Vec<u8>> {
+        use whatsapp_rust::buffa::Message as _;
+        let mut doc = wa::message::DocumentMessage::decode_from_slice(proto)
+            .map_err(|_| anyhow!("dados do arquivo ilegíveis"))?;
+        if let Ok(conteudo) = self.cliente.download(&doc).await {
+            drop(conteudo);
+            return Ok(proto.to_vec());
+        }
+        let chat_jid: Jid = chat.parse().map_err(|_| anyhow!("conversa inválida"))?;
+        let participante: Option<Jid> = if matches!(chat_jid.server, Server::Group) && !de_mim {
+            remetente.parse().ok()
+        } else {
+            None
+        };
+        let chave = doc.media_key.clone().ok_or_else(|| anyhow!("arquivo sem chave"))?;
+        let pedido = whatsapp_rust::MediaReuploadRequest {
+            msg_id: id,
+            chat_jid: &chat_jid,
+            media_key: &chave,
+            is_from_me: de_mim,
+            participant: participante.as_ref(),
+        };
+        match self.cliente.media_reupload().request(&pedido).await {
+            Ok(whatsapp_rust::MediaRetryResult::Success { direct_path }) => {
+                doc.direct_path = Some(direct_path);
+                let conteudo = self
+                    .cliente
+                    .download(&doc)
+                    .await
+                    .map_err(|_| anyhow!("o arquivo voltou ao servidor mas não abriu"))?;
+                drop(conteudo);
+                Ok(doc.encode_to_vec())
+            }
+            Ok(whatsapp_rust::MediaRetryResult::NotFound) => {
+                bail!("nem o seu celular nem quem mandou têm mais o arquivo")
+            }
+            Ok(_) => bail!("o WhatsApp não conseguiu recuperar o arquivo"),
+            Err(whatsapp_rust::MediaReuploadError::Timeout) => {
+                bail!("o arquivo expirou e ninguém respondeu ao pedido de reenvio (o celular está ligado?)")
+            }
+            Err(e) => bail!("o arquivo expirou e o pedido de reenvio falhou: {e}"),
+        }
+    }
+
+    /// Envio de qualquer mensagem já montada, com a trava de destino.
+    async fn enviar_mensagem_ao_usuario(
+        &self,
+        destino: &str,
+        grupo_autorizado: Option<&str>,
+        mensagem: wa::Message,
+    ) -> Result<String> {
         let jid: Jid = destino
             .parse()
             .map_err(|_| anyhow!("destino inválido"))?;
@@ -79,14 +170,9 @@ impl ConexaoWa {
             warn!("BLOQUEADO: tentativa de envio para destino que não é do próprio usuário");
             bail!("destino recusado: só é permitido enviar para a própria conta ou para o grupo do assistente");
         }
-        let texto = if texto.starts_with('🤖') {
-            texto.to_string()
-        } else {
-            format!("🤖 {texto}")
-        };
         let r = self
             .cliente
-            .send_text(jid.to_non_ad(), texto)
+            .send_message(jid.to_non_ad(), mensagem)
             .await
             .map_err(|e| anyhow!("falha no envio: {e}"))?;
         Ok(r.message_id)
@@ -96,6 +182,17 @@ impl ConexaoWa {
     /// usuário (lido da conexão principal, nunca da IA nem das mensagens). Recusa
     /// qualquer outro destino e recusa se as duas conexões forem a mesma conta.
     pub async fn enviar_ao_dono(&self, principal: &ConexaoWa, texto: &str) -> Result<String> {
+        let texto = if texto.starts_with('🤖') { texto.to_string() } else { format!("🤖 {texto}") };
+        self.enviar_mensagem_ao_dono(principal, wa::Message::text(texto)).await
+    }
+
+    /// Arquivo pelo segundo número, também só para o número principal.
+    pub async fn enviar_documento_ao_dono(&self, principal: &ConexaoWa, proto: &[u8]) -> Result<String> {
+        let msg = mensagem_de_documento(proto)?;
+        self.enviar_mensagem_ao_dono(principal, msg).await
+    }
+
+    async fn enviar_mensagem_ao_dono(&self, principal: &ConexaoWa, mensagem: wa::Message) -> Result<String> {
         let Some(dono) = principal.cliente.pn().filter(|j| j.is_pn()) else {
             bail!("número principal ainda não identificado");
         };
@@ -107,10 +204,9 @@ impl ConexaoWa {
         if eh_proprio(&dono, meu_pn.as_ref(), meu_lid.as_ref()) {
             bail!("o segundo número é o mesmo da conta principal");
         }
-        let texto = if texto.starts_with('🤖') { texto.to_string() } else { format!("🤖 {texto}") };
         let r = self
             .cliente
-            .send_text(dono, texto)
+            .send_message(dono, mensagem)
             .await
             .map_err(|e| anyhow!("falha no envio pelo segundo número: {e}"))?;
         Ok(r.message_id)
@@ -214,6 +310,21 @@ pub fn so_a_propria_conta(participantes: &[Vec<Jid>], pn: Option<&Jid>, lid: Opt
 /// Conversas que não interessam (status, canais, transmissões).
 fn chat_ignorado(chat: &Jid) -> bool {
     !matches!(chat.server, Server::Pn | Server::Lid | Server::Group)
+}
+
+/// Monta a mensagem de documento a partir dos dados guardados (sem citar a original).
+fn mensagem_de_documento(proto: &[u8]) -> Result<wa::Message> {
+    use whatsapp_rust::buffa::Message as _;
+    let mut doc = wa::message::DocumentMessage::decode_from_slice(proto)
+        .map_err(|_| anyhow!("dados do arquivo ilegíveis"))?;
+    doc.context_info = Default::default();
+    Ok(wa::Message { document_message: doc.into(), ..Default::default() })
+}
+
+/// Dados do documento (para reenviar ao usuário depois), se a mensagem for um.
+fn proto_documento(msg: &wa::Message) -> Option<Vec<u8>> {
+    use whatsapp_rust::buffa::Message as _;
+    msg.get_base_message().document_message.as_option().map(|d| d.encode_to_vec())
 }
 
 /// Tipo e texto de uma mensagem.
@@ -613,10 +724,25 @@ async fn tratar_mensagem(app: &AppRef, cliente: &Arc<Client>, msg: &wa::Message,
             crate::comandos::executar(app.clone(), con, chat, texto).await;
             return;
         }
+        // Resposta a um menu de opções: o número sozinho ("2"), sem o prefixo.
+        if let Some(t) = m.texto.as_deref()
+            && crate::menu::numero_escolhido(t).is_some()
+            && crate::menu::pendente(app).is_some()
+        {
+            let texto = format!("{}{}", app.cfg.prefixo_comando, t.trim());
+            crate::comandos::executar(app.clone(), con, m.chat.clone(), texto).await;
+            return;
+        }
     }
 
-    if app.pausado() || !app.banco.conversa_monitorada(&m.chat) {
+    // Áudio que você manda na conversa do assistente é um pedido: é transcrito (aqui no
+    // computador) e atendido como se fosse escrito, mesmo que essa conversa não seja acompanhada.
+    let audio_meu = m.de_mim && m.tipo == "audio" && app.eh_conversa_do_assistente(&con, &m.chat);
+    if !audio_meu && (app.pausado() || !app.banco.conversa_monitorada(&m.chat)) {
         return;
+    }
+    if let Some(p) = proto_documento(msg) {
+        let _ = app.banco.guardar_midia(&m.chat, &m.id, &p);
     }
     match app.banco.salvar_mensagem(&m) {
         Ok(true) => {}
@@ -754,6 +880,9 @@ fn importar_historico(app: &AppRef, hs: &whatsapp_rust::wacore::types::events::L
             let (tipo, texto) = tipo_e_texto(corpo);
             if tipo == "outro" {
                 continue;
+            }
+            if let (Some(p), Some(id)) = (proto_documento(corpo), key.id.as_deref()) {
+                let _ = app.banco.guardar_midia(&chat_s, id, &p);
             }
             let de_mim = key.from_me.unwrap_or(false);
             let remetente = if de_mim {

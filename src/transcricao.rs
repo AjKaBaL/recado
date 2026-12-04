@@ -192,6 +192,7 @@ async fn processar(app: &AppRef, f: Option<std::sync::Arc<Ferramentas>>, t: Tare
             let _ = app.banco.definir_texto(&t.chat, &t.id, &texto);
             let _ = app.banco.registrar_audio(&t.chat, &t.id, None, "transcrito", None);
             info!("Áudio transcrito ({} caracteres)", texto.chars().count());
+            pedido_por_audio(app, &t, &texto).await;
         }
         Ok(Err(e)) => {
             warn!("Falha na transcrição: {e}");
@@ -203,4 +204,34 @@ async fn processar(app: &AppRef, f: Option<std::sync::Arc<Ferramentas>>, t: Tare
     if app.cfg.transcricao.apagar_audio_depois {
         let _ = std::fs::remove_file(&t.arquivo);
     }
+}
+
+/// Áudio seu, recente, na conversa do assistente: vira um pedido (como se fosse escrito
+/// depois do prefixo). Áudios antigos reprocessados não disparam nada.
+async fn pedido_por_audio(app: &AppRef, t: &TarefaAudio, texto: &str) {
+    let texto = texto.trim();
+    if texto.is_empty() || !app.envio_habilitado() {
+        return;
+    }
+    let Some(con) = app.conexao.read().ok().and_then(|c| c.clone()) else { return };
+    if !app.eh_conversa_do_assistente(&con, &t.chat) {
+        return;
+    }
+    let meu_e_recente = app
+        .banco
+        .conexao()
+        .query_row("SELECT de_mim, data FROM mensagens WHERE chat=?1 AND id=?2", [&t.chat, &t.id], |r| {
+            Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map(|(de_mim, data)| de_mim && crate::app::agora() - data < 15 * 60)
+        .unwrap_or(false);
+    if !meu_e_recente {
+        return;
+    }
+    info!("Pedido por áudio recebido");
+    let mostrar: String = texto.chars().take(300).collect();
+    let _ = crate::notificacao::enviar(app, &format!("🎙️ Entendi: \"{mostrar}\"")).await;
+    let p = app.cfg.prefixo_comando.clone();
+    // Em paralelo: a fila de áudios não espera o assistente terminar.
+    tokio::spawn(crate::comandos::executar(app.clone(), con, t.chat.clone(), format!("{p} {texto}")));
 }

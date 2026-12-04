@@ -117,6 +117,7 @@ fn sistema(nome_usuario: &str) -> String {
     format!(
         "Você é o secretário pessoal de {nome_usuario}. Você lê conversas de WhatsApp e organiza o que importa para ele/ela.
 Agora é {dia_semana}, {data} (horário de Brasília).
+Calendário (use para converter dia da semana em data): {cal}.
 Nas mensagens, \"Eu\" é o próprio usuário ({nome_usuario}).
 
 Sua tarefa com as mensagens NOVAS (marcadas [m1], [m2]...):
@@ -148,7 +149,8 @@ Mensagens enviadas pelo próprio usuário (\"Eu\") raramente geram alerta.
 {REGRAS_SEGURANCA}
 
 Responda somente com o JSON pedido.",
-        data = hoje.format("%d/%m/%Y %H:%M")
+        data = hoje.format("%d/%m/%Y %H:%M"),
+        cal = calendario(hoje)
     )
 }
 
@@ -282,9 +284,11 @@ pub fn analisar_conversa(app: &App, ia: &dyn ProvedorIa, chat: &str, nome_usuari
     }
     u.push_str("</contexto>\n\n<mensagens>\n");
     let mut refs: HashMap<String, String> = HashMap::new();
+    let mut datas: HashMap<String, i64> = HashMap::new();
     for (i, m) in novas.iter().enumerate() {
         let r = format!("m{}", i + 1);
         u.push_str(&format!("[{r}] {}\n", linha(m)));
+        datas.insert(r.clone(), m.data);
         refs.insert(r, m.id.clone());
     }
     u.push_str("</mensagens>\n");
@@ -292,7 +296,7 @@ pub fn analisar_conversa(app: &App, ia: &dyn ProvedorIa, chat: &str, nome_usuari
     let bruto = ia.json(&sistema(nome_usuario), &u, &esquema())?;
     let saida: Saida = serde_json::from_value(bruto)?;
     let texto_novas: String = novas.iter().filter_map(|m| m.texto.as_deref()).collect::<Vec<_>>().join(" ");
-    let resultado = gravar(app, chat, &nome_chat, &refs, &assuntos, &pendencias, &texto_novas, saida)?;
+    let resultado = gravar(app, chat, &nome_chat, &refs, &datas, &assuntos, &pendencias, &texto_novas, saida)?;
     app.banco.marcar_analisadas(chat, &ids)?;
     Ok(Resultado { analisadas: ids.len(), ..resultado })
 }
@@ -315,8 +319,135 @@ fn semelhanca(a: &str, b: &str) -> f64 {
     a.intersection(&b).count() as f64 / a.union(&b).count() as f64
 }
 
+/// Sinais de que algo foi feito, nas mensagens novas.
+const FEITO: &[&str] = &[
+    "enviei", "mandei", "entreguei", "entregue", "paguei", "pago", "recebi", "recebido", "ja fiz", "fiz ja", "feito",
+    "pronto", "resolvido", "resolvi", "conclui", "segue", "seguem", "ja foi", "cancelad", "desmarc", "nao precisa",
+];
+
+fn pode_resolver(pendencia: &str, texto_novas: &str) -> bool {
+    let t = crate::banco::sem_acento(&texto_novas.to_lowercase());
+    // Só no começo de palavra: "feito" não pode casar com "efeito".
+    let t_esp = format!(" {} ", t.replace(|c: char| !c.is_alphanumeric(), " "));
+    if !FEITO.iter().any(|f| t_esp.contains(&format!(" {f}"))) {
+        return false;
+    }
+    let novas = palavras(&t);
+    let comuns = palavras(&crate::banco::sem_acento(&pendencia.to_lowercase()))
+        .into_iter()
+        .filter(|w| w.chars().count() >= 4 && !PALAVRAS_VAZIAS.contains(&w.as_str()) && novas.contains(w))
+        .count();
+    comuns >= 2
+}
+
 fn limpar_ref(r: &str) -> String {
     r.trim().trim_start_matches('[').trim_end_matches(']').to_lowercase()
+}
+
+const DIAS_SEMANA: &[(&str, u32)] =
+    &[("segunda", 0), ("terca", 1), ("quarta", 2), ("quinta", 3), ("sexta", 4), ("sabado", 5), ("domingo", 6)];
+
+/// Confere a data que a IA calculou contra o que foi dito ("quarta", "amanhã", "02/12").
+/// A IA pequena erra a conta do calendário ("próxima quarta (05/12)", que é um sábado);
+/// aqui a data é refeita a partir do dia da mensagem. Devolve (prazo, prazo_texto) corrigidos.
+fn corrigir_prazo(texto: Option<&str>, prazo: Option<i64>, data_msg: i64) -> (Option<i64>, Option<String>) {
+    let Some(texto) = texto else { return (prazo, None) };
+    let t = crate::banco::sem_acento(&texto.to_lowercase());
+    let Some(dia_msg) = Local.timestamp_opt(data_msg, 0).single().map(|d| d.date_naive()) else {
+        return (prazo, Some(texto.to_string()));
+    };
+    // Data dd/mm escrita no texto (se houver).
+    let escrita = {
+        let re = regex_dd_mm(&t);
+        re.and_then(|(d, m)| {
+            let ano = if m < dia_msg.month() && dia_msg.month() >= 11 { dia_msg.year() + 1 } else { dia_msg.year() };
+            NaiveDate::from_ymd_opt(ano, m, d)
+        })
+    };
+    let semana = DIAS_SEMANA.iter().find(|(n, _)| t.contains(n)).map(|(_, d)| *d);
+    let esperado = if t.contains("amanha") {
+        Some(dia_msg + chrono::Duration::days(1))
+    } else if t.contains("hoje") {
+        Some(dia_msg)
+    } else if let Some(ds) = semana {
+        match escrita {
+            // "quarta 09/12": a data escrita bate com o dia da semana, vale ela.
+            Some(e) if e.weekday().num_days_from_monday() == ds => Some(e),
+            _ => {
+                let atual = dia_msg.weekday().num_days_from_monday();
+                let falta = (ds + 7 - atual) % 7;
+                Some(dia_msg + chrono::Duration::days(if falta == 0 { 7 } else { falta } as i64))
+            }
+        }
+    } else {
+        escrita
+    };
+    let Some(esperado) = esperado else { return (prazo, Some(texto.to_string())) };
+    let atual = prazo.and_then(|p| Local.timestamp_opt(p, 0).single());
+    if atual.is_some_and(|a| a.date_naive() == esperado) {
+        return (prazo, Some(texto.to_string()));
+    }
+    let hora = atual.map(|a| a.time()).unwrap_or_else(|| chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+    let novo = Local.from_local_datetime(&esperado.and_time(hora)).single().map(|d| d.timestamp());
+    // Troca no texto a data errada (dd/mm) pela certa.
+    let certo = esperado.format("%d/%m").to_string();
+    let mut texto_novo = String::new();
+    let mut resto = texto;
+    while let Some(i) = resto.find(|c: char| c.is_ascii_digit()) {
+        let (antes, depois) = resto.split_at(i);
+        let fim = depois.find(|c: char| !(c.is_ascii_digit() || c == '/')).unwrap_or(depois.len());
+        let pedaco = &depois[..fim];
+        texto_novo.push_str(antes);
+        if regex_dd_mm(pedaco).is_some() && pedaco.contains('/') {
+            texto_novo.push_str(&certo);
+        } else {
+            texto_novo.push_str(pedaco);
+        }
+        resto = &depois[fim..];
+    }
+    texto_novo.push_str(resto);
+    // Data já passada (mensagem antiga): fica sem prazo, como faria `converter_prazo`.
+    (novo.filter(|n| *n > agora() - 86400), Some(texto_novo))
+}
+
+/// Primeiro "dd/mm" do texto.
+fn regex_dd_mm(t: &str) -> Option<(u32, u32)> {
+    let b = t.as_bytes();
+    for i in 0..b.len() {
+        if !b[i].is_ascii_digit() || (i > 0 && b[i - 1].is_ascii_digit()) {
+            continue;
+        }
+        let num = |s: usize| -> Option<(u32, usize)> {
+            let mut e = s;
+            while e < b.len() && b[e].is_ascii_digit() && e - s < 2 {
+                e += 1;
+            }
+            (e > s).then(|| (t[s..e].parse().unwrap_or(0), e))
+        };
+        if let Some((d, e)) = num(i)
+            && e < b.len()
+            && b[e] == b'/'
+            && let Some((m, e2)) = num(e + 1)
+            && (e2 >= b.len() || !b[e2].is_ascii_digit())
+            && (1..=31).contains(&d)
+            && (1..=12).contains(&m)
+        {
+            return Some((d, m));
+        }
+    }
+    None
+}
+
+/// Calendário dos próximos dias, para a IA não errar a conta ("quarta = 02/12").
+fn calendario(hoje: chrono::DateTime<Local>) -> String {
+    let nomes = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"];
+    (-7..=14)
+        .map(|i| {
+            let d = hoje + chrono::Duration::days(i);
+            format!("{} {}", nomes[d.weekday().num_days_from_monday() as usize], d.format("%d/%m"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn converter_prazo(s: &str) -> Option<i64> {
@@ -336,19 +467,16 @@ fn gravar(
     chat: &str,
     nome_chat: &str,
     refs: &HashMap<String, String>,
+    datas: &HashMap<String, i64>,
     assuntos_existentes: &[(i64, String, String, i64)],
     pendencias: &[(i64, String, String, String, String)],
     texto_novas: &str,
     mut s: Saida,
 ) -> Result<Resultado> {
-    // Só aceita "resolvido" se a pendência tem algo em comum com as mensagens novas
-    // (evita a IA fechar a pendência errada).
-    let palavras_novas = palavras(texto_novas);
-    s.resolvidos.retain(|id| {
-        pendencias.iter().any(|p| {
-            p.0 == *id && palavras(&p.2).iter().any(|w| w.chars().count() >= 3 && palavras_novas.contains(w) && !PALAVRAS_VAZIAS.contains(&w.as_str()))
-        })
-    });
+    // Só aceita "resolvido" quando as mensagens novas falam do mesmo assunto (2+ palavras
+    // marcantes em comum) E dizem que algo foi feito ("enviei", "entreguei", "recebi"...).
+    // Antes bastava uma palavra comum ("trabalho"), e a IA fechava entregas que ainda iam acontecer.
+    s.resolvidos.retain(|id| pendencias.iter().any(|p| p.0 == *id && pode_resolver(&p.2, texto_novas)));
     let agora = agora();
     let mut c = app.banco.conexao();
     let tx = c.transaction()?;
@@ -432,6 +560,9 @@ fn gravar(
         }
         let prazo_texto = it.prazo_texto.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let prazo = it.prazo_data.as_deref().and_then(converter_prazo);
+        let data_msg = datas.get(&limpar_ref(&it.mensagem)).copied().unwrap_or(agora);
+        let (prazo, prazo_texto) = corrigir_prazo(prazo_texto, prazo, data_msg);
+        let prazo_texto = prazo_texto.as_deref();
         let msg_id = refs.get(&limpar_ref(&it.mensagem));
         let assunto = titulo_para_id.get(&it.assunto.trim().to_lowercase());
         tx.execute(
@@ -502,6 +633,35 @@ mod testes {
     fn detecta_pendencia_repetida() {
         assert!(semelhanca("Enviar o PDF do artigo para Maria até sexta-feira.", "(a confirmar) Enviar o PDF do artigo para Maria até sexta-feira") >= 0.6);
         assert!(semelhanca("Enviar o PDF do artigo", "Pagar a conta de luz") < 0.2);
+    }
+
+    #[test]
+    fn corrige_data_do_dia_da_semana() {
+        // Mensagem de hoje às 10h; a IA diz "quarta (dd/mm errado)".
+        let hoje = Local::now().date_naive();
+        let msg = Local.from_local_datetime(&hoje.and_hms_opt(10, 0, 0).unwrap()).unwrap().timestamp();
+        let falta = (2 + 7 - hoje.weekday().num_days_from_monday()) % 7;
+        let quarta = hoje + chrono::Duration::days(if falta == 0 { 7 } else { falta } as i64);
+        let errada = quarta + chrono::Duration::days(3);
+        let (p, t) = corrigir_prazo(Some(&format!("na próxima quarta-feira ({})", errada.format("%d/%m"))), None, msg);
+        assert_eq!(Local.timestamp_opt(p.unwrap(), 0).unwrap().date_naive(), quarta);
+        assert_eq!(t.unwrap(), format!("na próxima quarta-feira ({})", quarta.format("%d/%m")));
+        // "amanhã" é o dia seguinte à mensagem.
+        let (p, _) = corrigir_prazo(Some("amanhã às 15h"), None, msg);
+        assert_eq!(Local.timestamp_opt(p.unwrap(), 0).unwrap().date_naive(), hoje + chrono::Duration::days(1));
+        // Data certa fica como está.
+        let certo = Local.from_local_datetime(&quarta.and_hms_opt(18, 0, 0).unwrap()).unwrap().timestamp();
+        assert_eq!(corrigir_prazo(Some("quarta-feira"), Some(certo), msg).0, Some(certo));
+        assert_eq!(regex_dd_mm("quarta 2/12 às 18h"), Some((2, 12)));
+        assert_eq!(regex_dd_mm("das 18h às 20h30"), None);
+    }
+
+    #[test]
+    fn so_resolve_com_sinal_de_feito() {
+        let p = "Entregar o trabalho manuscrito da professora Marta na faculdade";
+        assert!(!pode_resolver(p, "Ale, o trabalho da Marta ainda dá tempo de encaminhar hoje? Pode, mas precisa ser manuscrito"));
+        assert!(!pode_resolver(p, "efeito da medicação, trabalho manuscrito difícil"));
+        assert!(pode_resolver(p, "Eu: já entreguei o trabalho manuscrito da Marta"));
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub struct Mensagem {
     pub origem: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct Conversa {
     pub jid: String,
     pub nome: String,
@@ -46,6 +46,28 @@ pub struct Conversa {
     pub numero: Option<String>,
     /// Data da mensagem mais antiga guardada (até onde vai o histórico).
     pub primeira_msg: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+/// Um arquivo (documento) recebido numa conversa.
+pub struct Arquivo {
+    pub chat: String,
+    pub id: String,
+    pub data: i64,
+    pub nome: String,
+    pub legenda: String,
+    pub remetente: String,
+    pub texto_perto: String,
+}
+
+/// "[documento: Aula 6.pdf] legenda" → ("Aula 6.pdf", "legenda").
+pub fn separar_documento(texto: &str) -> (String, String) {
+    if let Some(resto) = texto.strip_prefix("[documento: ")
+        && let Some(fim) = resto.find(']')
+    {
+        return (resto[..fim].trim().to_string(), resto[fim + 1..].trim().to_string());
+    }
+    (String::new(), texto.trim().to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +129,16 @@ CREATE TABLE IF NOT EXISTS mensagens (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_chat_data ON mensagens(chat, data);
 CREATE INDEX IF NOT EXISTS idx_msg_data ON mensagens(data);
+
+-- Dados para baixar de novo um arquivo recebido (chave e endereço no servidor do
+-- WhatsApp, ~1 KB). NUNCA o conteúdo do arquivo. Permitem mandar o arquivo de volta
+-- só para o usuário.
+CREATE TABLE IF NOT EXISTS midias (
+    chat   TEXT NOT NULL,
+    id     TEXT NOT NULL,
+    proto  BLOB NOT NULL,
+    PRIMARY KEY(chat, id)
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS mensagens_fts USING fts5(
     texto, content='mensagens', content_rowid='rowid_',
@@ -180,6 +212,14 @@ CREATE TABLE IF NOT EXISTS itens (
     lembrado    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_itens_estado ON itens(estado, prazo);
+
+-- Notas e listas do usuário ("compras", "ideias"…).
+CREATE TABLE IF NOT EXISTS notas (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    lista  TEXT NOT NULL,
+    texto  TEXT NOT NULL,
+    criado INTEGER NOT NULL
+);
 "#;
 
 impl Banco {
@@ -195,13 +235,72 @@ impl Banco {
                 con.execute_batch(&format!("ALTER TABLE conversas ADD COLUMN {col} {tipo}"))?;
             }
         }
+        // Lembretes que se repetem (diario, dias_uteis, semanal, mensal).
+        if !con.prepare("SELECT 1 FROM pragma_table_info('itens') WHERE name='repetir'")?.exists([])? {
+            con.execute_batch("ALTER TABLE itens ADD COLUMN repetir TEXT")?;
+        }
         // Espaço em disco: o arquivo temporário (-wal) volta a no máximo 4 MB depois de
         // cada gravação no banco principal, e é esvaziado ao abrir.
         con.execute_batch(
             "PRAGMA journal_size_limit = 4194304;
              PRAGMA wal_checkpoint(TRUNCATE);",
         )?;
+        // Confere se o arquivo está inteiro (rápido). Danificado → erro "malformed",
+        // e quem abriu restaura a cópia do dia.
+        let ok: String = con.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if ok != "ok" {
+            anyhow::bail!("database disk image is malformed ({ok})");
+        }
         Ok(Self { con: Mutex::new(con) })
+    }
+
+    /// Guarda uma cópia do banco por dia em `copias/` (fica com as 3 mais novas).
+    pub fn copia_do_dia(&self, pasta: &Path) -> Result<()> {
+        let dir = pasta.join("copias");
+        std::fs::create_dir_all(&dir)?;
+        let hoje = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let destino = dir.join(format!("assistente-{hoje}.db"));
+        if destino.exists() {
+            return Ok(());
+        }
+        let tmp = dir.join("gravando.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        self.c().execute("VACUUM INTO ?1", [tmp.to_string_lossy().to_string()])?;
+        std::fs::rename(&tmp, &destino)?;
+        let mut copias: Vec<_> = std::fs::read_dir(&dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("assistente-") && n.ends_with(".db")))
+            .collect();
+        copias.sort();
+        while copias.len() > 3 {
+            let _ = std::fs::remove_file(copias.remove(0));
+        }
+        Ok(())
+    }
+
+    /// Troca um banco danificado pela cópia mais nova de `copias/`. O danificado fica
+    /// guardado como `assistente-danificado-<data>.db`. Devolve a cópia usada.
+    pub fn restaurar_copia(pasta: &Path) -> Result<std::path::PathBuf> {
+        let mut copias: Vec<_> = std::fs::read_dir(pasta.join("copias"))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        copias.retain(|p: &std::path::PathBuf| p.extension().is_some_and(|e| e == "db"));
+        copias.sort();
+        let Some(copia) = copias.pop() else { anyhow::bail!("não há cópia do banco para restaurar") };
+        let marca = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let banco = pasta.join("assistente.db");
+        if banco.exists() {
+            std::fs::rename(&banco, pasta.join(format!("assistente-danificado-{marca}.db")))?;
+        }
+        for ext in ["db-wal", "db-shm"] {
+            let f = pasta.join(format!("assistente.{ext}"));
+            if f.exists() {
+                let _ = std::fs::rename(&f, pasta.join(format!("assistente-danificado-{marca}.{ext}")));
+            }
+        }
+        std::fs::copy(&copia, &banco)?;
+        Ok(copia)
     }
 
     fn c(&self) -> MutexGuard<'_, Connection> {
@@ -373,6 +472,25 @@ impl Banco {
             .flatten()
     }
 
+    /// Data da mensagem mais recente guardada (qualquer conversa).
+    pub fn ultima_mensagem(&self) -> Option<i64> {
+        self.c().query_row("SELECT MAX(data) FROM mensagens", [], |r| r.get(0)).ok().flatten()
+    }
+
+    /// Mensagem mais antiga da conversa com data depois de `desde` (ponto de partida para
+    /// pedir ao celular o que falta num buraco do histórico).
+    pub fn mais_antiga_depois(&self, chat: &str, desde: i64) -> Option<(String, bool, i64)> {
+        self.c()
+            .query_row(
+                "SELECT id, de_mim, data FROM mensagens WHERE chat=?1 AND data>?2 ORDER BY data ASC, rowid_ ASC LIMIT 1",
+                rusqlite::params![chat, desde],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     pub fn listar_conversas(&self, filtro: &str) -> Result<Vec<Conversa>> {
         let c = self.c();
         let mut st = c.prepare(
@@ -534,6 +652,71 @@ impl Banco {
         Ok(v)
     }
 
+    // ---------- arquivos ----------
+
+    pub fn guardar_midia(&self, chat: &str, id: &str, proto: &[u8]) -> Result<()> {
+        self.c().execute(
+            "INSERT OR REPLACE INTO midias(chat, id, proto) VALUES (?1, ?2, ?3)",
+            params![chat, id, proto],
+        )?;
+        Ok(())
+    }
+
+    pub fn midia(&self, chat: &str, id: &str) -> Option<Vec<u8>> {
+        self.c()
+            .query_row("SELECT proto FROM midias WHERE chat=?1 AND id=?2", [chat, id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Arquivos (documentos) de uma conversa desde `desde`, mais recentes primeiro,
+    /// com a mensagem de texto que veio logo antes (ajuda a saber a matéria).
+    pub fn arquivos_da_conversa(&self, chat: &str, desde: i64, limite: i64) -> Result<Vec<Arquivo>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT m.id, m.data, COALESCE(m.texto,''), m.nome_remetente, m.de_mim,
+                    (SELECT t.texto FROM mensagens t
+                      WHERE t.chat=m.chat AND t.tipo='texto' AND t.data BETWEEN m.data-600 AND m.data
+                      ORDER BY t.data DESC LIMIT 1)
+             FROM mensagens m
+             WHERE m.chat=?1 AND m.tipo='documento' AND m.data>=?2
+             ORDER BY m.data DESC LIMIT ?3",
+        )?;
+        let v = st
+            .query_map(params![chat, desde, limite], |r| {
+                let texto: String = r.get(2)?;
+                let (nome, legenda) = separar_documento(&texto);
+                let de_mim: bool = r.get(4)?;
+                Ok(Arquivo {
+                    chat: chat.to_string(),
+                    id: r.get(0)?,
+                    data: r.get(1)?,
+                    nome,
+                    legenda,
+                    remetente: if de_mim { "Eu".into() } else { r.get(3)? },
+                    texto_perto: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(v)
+    }
+
+    /// Primeira mensagem guardada DEPOIS de uma mensagem (para pedir ao celular a anterior a ela).
+    pub fn mensagem_depois(&self, chat: &str, data: i64, id: &str) -> Option<(String, bool, i64)> {
+        self.c()
+            .query_row(
+                "SELECT id, de_mim, data FROM mensagens
+                 WHERE chat=?1 AND (data>?2 OR (data=?2 AND id<>?3 AND rowid_ > (SELECT rowid_ FROM mensagens WHERE chat=?1 AND id=?3)))
+                 ORDER BY data ASC, rowid_ ASC LIMIT 1",
+                params![chat, data, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     /// Busca antiga por qualquer palavra, mais recentes primeiro (usada na análise).
     pub fn buscar_qualquer(&self, termos: &str, limite: i64) -> Result<Vec<MensagemExibicao>> {
         let consulta = consulta_fts(termos);
@@ -653,7 +836,8 @@ impl Banco {
         self.c().execute_batch(
             "DELETE FROM assunto_mensagens; DELETE FROM itens; DELETE FROM assuntos;
              DELETE FROM mensagens; DELETE FROM audios; DELETE FROM enviadas_pelo_assistente;
-             DELETE FROM agenda; DELETE FROM estado WHERE chave LIKE 'historico_completo:%';
+             DELETE FROM agenda; DELETE FROM midias; DELETE FROM estado WHERE chave LIKE 'historico_completo:%';
+             DELETE FROM estado WHERE chave IN ('lista_material', 'conversa_recente', 'materias_arquivos');
              INSERT INTO mensagens_fts(mensagens_fts) VALUES('rebuild');
              UPDATE conversas SET ultima_msg=NULL;
              VACUUM;",
@@ -811,6 +995,12 @@ mod testes {
         assert_eq!(b.contadores().mensagens, 2);
         b.apagar_historico().unwrap();
         assert_eq!(b.contadores().mensagens, 0);
+    }
+
+    #[test]
+    fn nome_do_documento() {
+        assert_eq!(separar_documento("[documento: Aula 6.pdf] leiam"), ("Aula 6.pdf".into(), "leiam".into()));
+        assert_eq!(separar_documento("[documento: P1.pdf]"), ("P1.pdf".into(), String::new()));
     }
 
     #[test]

@@ -78,6 +78,54 @@ impl Ollama {
     }
 }
 
+impl Ollama {
+    /// Conversa com ações ("tools" do Ollama). Devolve a mensagem da IA, que pode
+    /// trazer `tool_calls` (ações a executar) ou `content` (a resposta final).
+    pub fn conversar(&self, mensagens: &[Value], ferramentas: &Value) -> Result<Value> {
+        match self.conversar_com(mensagens, ferramentas, self.pensar) {
+            Err(_) if self.pensar => self.conversar_com(mensagens, ferramentas, false),
+            r => r,
+        }
+    }
+
+    fn conversar_com(&self, mensagens: &[Value], ferramentas: &Value, pensar: bool) -> Result<Value> {
+        let corpo = json!({
+            "model": self.modelo,
+            "stream": false,
+            "think": pensar,
+            "keep_alive": "10m",
+            "options": {
+                "temperature": 0.1,
+                "num_ctx": self.contexto,
+                "repeat_penalty": 1.15,
+                "num_predict": if pensar { 4096 } else { 1500 },
+            },
+            "messages": mensagens,
+            "tools": ferramentas,
+        });
+        let resp: Value = self
+            .agente
+            .post(format!("{}/api/chat", self.url))
+            .send_json(&corpo)
+            .map_err(|e| anyhow!("Ollama não respondeu: {e}"))?
+            .body_mut()
+            .read_json()
+            .map_err(|e| anyhow!("resposta do Ollama ilegível: {e}"))?;
+        let mut msg = resp["message"].clone();
+        if !msg.is_object() {
+            return Err(anyhow!("resposta do Ollama sem mensagem"));
+        }
+        if let Some(t) = msg["content"].as_str() {
+            msg["content"] = Value::String(limpar_pensamento(t));
+        }
+        // O "pensamento" não volta para a conversa.
+        if let Some(o) = msg.as_object_mut() {
+            o.remove("thinking");
+        }
+        Ok(msg)
+    }
+}
+
 impl ProvedorIa for Ollama {
     fn texto(&self, sistema: &str, usuario: &str) -> Result<String> {
         self.chat(sistema, usuario, None)
@@ -132,6 +180,10 @@ pub fn higienizar(texto: &str) -> String {
         .replace("</mensagens", "‹/mensagens")
         .replace("<contexto", "‹contexto")
         .replace("</contexto", "‹/contexto")
+        .replace("<resultado", "‹resultado")
+        .replace("</resultado", "‹/resultado")
+        .replace("<conversa_recente", "‹conversa_recente")
+        .replace("</conversa_recente", "‹/conversa_recente")
 }
 
 #[cfg(test)]

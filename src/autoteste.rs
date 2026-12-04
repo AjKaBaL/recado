@@ -141,6 +141,9 @@ pub fn executar(args: &[String], pasta: &Path, cfg: Config) -> Option<Result<()>
         }),
         Some("--testar-ia") => Some(testar_ia(pasta, cfg)),
         Some("--perguntar") => Some(perguntar(pasta, cfg, &args[2..].join(" "))),
+        Some("--testar-menu") => Some(testar_menu(pasta, cfg, &args[2..])),
+        Some("--assistente") => Some(assistente(pasta, cfg, &args[2..].join(" "))),
+        Some("--testar-assistente") => Some(testar_assistente(pasta, cfg)),
         Some("--testar-espaco") => {
             let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100_000);
             Some(testar_espaco(n))
@@ -252,7 +255,81 @@ pub fn testar_espaco(quantidade: usize) -> Result<()> {
 }
 
 /// Faz uma pergunta usando as mensagens REAIS guardadas, sem enviar nada pelo WhatsApp.
+/// App com o banco REAL, sem WhatsApp (para testes de linha de comando).
+fn app_real(pasta: &Path, cfg: Config) -> Result<App> {
+    let banco = Banco::abrir(&pasta.join("assistente.db"))?;
+    let (tx, _rx) = mpsc::channel(1);
+    Ok(App {
+        pasta: pasta.to_path_buf(),
+        cfg,
+        banco,
+        estado: RwLock::new(EstadoConexao::default()),
+        conexao: RwLock::new(None),
+        fila_audio: tx,
+        ia_disponivel: AtomicBool::new(true),
+        transcricao_disponivel: AtomicBool::new(false),
+        sair: tokio::sync::Notify::new(),
+        pedido_sair: AtomicBool::new(false),
+        bandeja_ativa: AtomicBool::new(false),
+        historico_recebido: std::sync::atomic::AtomicI64::new(0),
+        segundo: RwLock::new(None),
+        estado_segundo: RwLock::new(Default::default()),
+        mudou_segundo: tokio::sync::Notify::new(),
+        computador: Default::default(),
+        ajuste: None,
+    })
+}
+
+/// `--testar-menu "pedido" N`: mostra o menu que o pedido geraria e roda a opção N
+/// (com o banco real, sem enviar nada). Apaga o menu no fim, para não valer no app.
+pub fn testar_menu(pasta: &Path, cfg: Config, args: &[String]) -> Result<()> {
+    let app = app_real(pasta, cfg)?;
+    let (pedido, n) = match args.last().and_then(|s| s.parse::<usize>().ok()) {
+        Some(n) => (args[..args.len() - 1].join(" "), Some(n)),
+        None => (args.join(" "), None),
+    };
+    match crate::menu::talvez_menu(&app, &pedido) {
+        None => println!("(sem menu: o pedido não é vago)"),
+        Some(m) => {
+            println!("{m}");
+            if let Some(n) = n {
+                let t0 = std::time::Instant::now();
+                match crate::menu::escolher(&app, n) {
+                    Ok(Ok(p)) => println!("
+--- opção {n}: vai para o assistente com o pedido: {p}"),
+                    Ok(Err(r)) | Err(r) => println!("
+--- opção {n} ({:.0} s):
+{}", t0.elapsed().as_secs_f64(), r.chars().take(1200).collect::<String>()),
+                }
+            }
+        }
+    }
+    let _ = app.banco.remover_estado("menu_pendente");
+    Ok(())
+}
+
 pub fn perguntar(pasta: &Path, cfg: Config, pergunta: &str) -> Result<()> {
+    let app = app_real(pasta, cfg)?;
+    let termos = crate::banco::termos_importantes(pergunta);
+    let citadas = resumos::conversas_citadas(&app, &termos);
+    println!("Palavras usadas: {termos:?}");
+    println!("Conversas reconhecidas: {:?}", citadas.iter().map(|c| c.0.nome.as_str()).collect::<Vec<_>>());
+    let t0 = std::time::Instant::now();
+    let r = if resumos::quer_material(pergunta) {
+        println!("(pedido de material)");
+        resumos::material(&app, pergunta)?
+    } else {
+        resumos::responder_pergunta(&app, pergunta)?
+    };
+    println!("
+Resposta ({:.0} s):
+{r}", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// `--assistente "pedido"`: o assistente com ações, usando o banco real (sem WhatsApp:
+/// a ação de enviar arquivos responde que está sem conexão).
+pub fn assistente(pasta: &Path, cfg: Config, pedido: &str) -> Result<()> {
     let banco = Banco::abrir(&pasta.join("assistente.db"))?;
     let (tx, _rx) = mpsc::channel(1);
     let app = App {
@@ -274,14 +351,69 @@ pub fn perguntar(pasta: &Path, cfg: Config, pergunta: &str) -> Result<()> {
         computador: Default::default(),
         ajuste: None,
     };
-    let termos = crate::banco::termos_importantes(pergunta);
-    let citadas = resumos::conversas_citadas(&app, &termos);
-    println!("Palavras usadas: {termos:?}");
-    println!("Conversas reconhecidas: {:?}", citadas.iter().map(|c| c.0.nome.as_str()).collect::<Vec<_>>());
+    let app = std::sync::Arc::new(app);
     let t0 = std::time::Instant::now();
-    let r = resumos::responder_pergunta(&app, pergunta)?;
-    println!("
-Resposta ({:.0} s):
-{r}", t0.elapsed().as_secs_f64());
+    let r = crate::agente::atender(&app, None, pedido, None)?;
+    println!("Resposta ({:.0} s):
+{}", t0.elapsed().as_secs_f64(), r.unwrap_or_else(|| "(modelo sem suporte a ações)".into()));
+    Ok(())
+}
+
+/// `--testar-assistente`: vários jeitos de pedir a mesma coisa. Confere se o assistente
+/// escolhe a AÇÃO e a CONVERSA certas (sem enviar nada: as ações são simuladas).
+/// Use com uma cópia do banco (variável ASSISTENTE_DADOS).
+pub fn testar_assistente(pasta: &Path, cfg: Config) -> Result<()> {
+    let banco = Banco::abrir(&pasta.join("assistente.db"))?;
+    let (tx, _rx) = mpsc::channel(1);
+    let app = App {
+        pasta: pasta.to_path_buf(),
+        cfg,
+        banco,
+        estado: RwLock::new(EstadoConexao::default()),
+        conexao: RwLock::new(None),
+        fila_audio: tx,
+        ia_disponivel: AtomicBool::new(true),
+        transcricao_disponivel: AtomicBool::new(false),
+        sair: tokio::sync::Notify::new(),
+        pedido_sair: AtomicBool::new(false),
+        bandeja_ativa: AtomicBool::new(false),
+        historico_recebido: std::sync::atomic::AtomicI64::new(0),
+        segundo: RwLock::new(None),
+        estado_segundo: RwLock::new(Default::default()),
+        mudou_segundo: tokio::sync::Notify::new(),
+        computador: Default::default(),
+        ajuste: None,
+    };
+    let app = std::sync::Arc::new(app);
+    let grupo = std::env::var("ASSISTENTE_TESTE_GRUPO").unwrap_or_else(|_| "Turma".into()).to_lowercase();
+    // (pedido, ação esperada, a conversa deve ser o grupo?)
+    let casos: &[(&str, &str, bool)] = &[
+        ("Mande aqui todo o material desse semestre dividido por matéria do grupo bacharel de direito", "enviar_material_por_materia", true),
+        ("manda o material do grupo da faculdade separado por matéria", "enviar_material_por_materia", true),
+        ("Me envia os PDFs da faculdade desse semestre", "enviar_material_por_materia", true),
+        ("quais arquivos mandaram no grupo bacharel em direito?", "listar_material", true),
+        ("quando é a prova de previdenciário?", "buscar_mensagens", false),
+        ("me lembra amanhã às 9h de levar o documento", "criar_lembrete", false),
+        ("o que estão falando no grupo da faculdade?", "ultimas_mensagens|resumir_conversa", true),
+        ("me lembra toda segunda às 8h de pagar a academia", "criar_lembrete", false),
+        ("o que tenho marcado essa semana?", "ver_agenda", false),
+        ("coloca ovos e arroz na lista de compras", "anotar", false),
+        ("o que tem na minha lista de compras?", "ver_notas", false),
+    ];
+    let mut certos = 0;
+    for (pedido, esperado, no_grupo) in casos {
+        let _ = app.banco.remover_estado("conversa_recente");
+        let mut reg = crate::agente::Registro::default();
+        let t0 = std::time::Instant::now();
+        let r = crate::agente::atender_com(&app, None, pedido, Some(&mut reg), None);
+        let acao_ok = reg.acoes.iter().any(|(a, _)| esperado.split('|').any(|e| e == a));
+        let conv_ok = !no_grupo || reg.acoes.iter().any(|(a, c)| esperado.split('|').any(|e| e == a) && c.to_lowercase().contains(&grupo));
+        let ok = acao_ok && conv_ok && r.is_ok();
+        if ok {
+            certos += 1;
+        }
+        println!("{} {:>3} s | {pedido}\n      ações: {:?}", if ok { "OK  " } else { "ERRO" }, t0.elapsed().as_secs(), reg.acoes);
+    }
+    println!("\n{certos} de {} certos", casos.len());
     Ok(())
 }

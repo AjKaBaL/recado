@@ -3,7 +3,9 @@
 // Na versão final não abre janela preta: o assistente fica no ícone perto do relógio.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agenda;
 mod agendador;
+mod agente;
 mod analise;
 mod app;
 mod autoteste;
@@ -11,6 +13,7 @@ mod banco;
 mod comandos;
 mod computador;
 mod config;
+mod menu;
 mod ia;
 mod notificacao;
 mod ollama;
@@ -56,11 +59,28 @@ fn iniciar_logs(pasta: &std::path::Path) -> Result<()> {
 
 use sistema::abrir_navegador;
 
-fn apagar_sessao(pasta: &std::path::Path) {
+/// Apaga a sessão do WhatsApp. Devolve `false` se o arquivo ainda está preso por outra
+/// parte do programa (no Windows não dá para apagar arquivo aberto); nesse caso a marca
+/// fica, para a sessão ser apagada na próxima abertura.
+fn apagar_sessao(pasta: &std::path::Path) -> bool {
     for nome in ["sessao-whatsapp.db", "sessao-whatsapp.db-wal", "sessao-whatsapp.db-shm"] {
         let _ = std::fs::remove_file(pasta.join(nome));
     }
+    if pasta.join("sessao-whatsapp.db").exists() {
+        return false;
+    }
     let _ = std::fs::remove_file(pasta.join("apagar-sessao.marca"));
+    true
+}
+
+const ARG_REINICIANDO: &str = "--reiniciando";
+
+/// Abre uma cópia nova do assistente (em segundo plano) e fecha esta.
+fn reiniciar_e_sair() -> ! {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args([sistema::ARG_SEGUNDO_PLANO, ARG_REINICIANDO]).spawn();
+    }
+    std::process::exit(0);
 }
 
 #[tokio::main]
@@ -89,7 +109,7 @@ async fn principal() -> Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     let segundo_plano = args.iter().any(|a| a == sistema::ARG_SEGUNDO_PLANO);
-    if args.get(1).is_some_and(|a| a.starts_with("--testar") || a == "--perguntar") {
+    if args.get(1).is_some_and(|a| a.starts_with("--testar") || a == "--perguntar" || a == "--assistente") {
         // Autotestes: mostram o resultado numa janela de texto.
         let nova_janela = sistema::abrir_console();
         let (pasta_t, cfg_t) = (pasta.clone(), cfg.clone());
@@ -107,6 +127,15 @@ async fn principal() -> Result<()> {
     }
 
     // Só uma cópia do assistente por vez: se já estiver aberto, só mostra o painel.
+    // Ao reiniciar sozinho, espera a cópia anterior terminar de fechar.
+    if args.iter().any(|a| a == ARG_REINICIANDO) {
+        for _ in 0..40 {
+            if std::net::TcpListener::bind(("127.0.0.1", cfg.porta_painel)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
     if std::net::TcpListener::bind(("127.0.0.1", cfg.porta_painel)).is_err() {
         if !segundo_plano {
             abrir_navegador(&url_painel);
@@ -122,11 +151,28 @@ async fn principal() -> Result<()> {
     );
 
     if pasta.join("apagar-sessao.marca").exists() {
-        apagar_sessao(&pasta);
-        info!("Sessão anterior apagada a pedido do usuário");
+        if apagar_sessao(&pasta) {
+            info!("Sessão anterior apagada; um novo QR Code será gerado");
+        } else {
+            warn!("Não consegui apagar a sessão anterior (arquivo em uso por outro programa)");
+        }
     }
 
-    let banco = banco::Banco::abrir(&pasta.join("assistente.db"))?;
+    let banco = match banco::Banco::abrir(&pasta.join("assistente.db")) {
+        Ok(b) => b,
+        Err(e) if format!("{e:#}").contains("malformed") || format!("{e:#}").contains("not a database") => {
+            warn!("O banco de mensagens está danificado; voltando para a cópia mais recente");
+            let copia = banco::Banco::restaurar_copia(&pasta).context("restaurando a cópia do banco")?;
+            info!("Banco restaurado de {}", copia.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
+            let b = banco::Banco::abrir(&pasta.join("assistente.db"))?;
+            // O que chegou depois da cópia é pedido de novo ao celular, aos poucos.
+            if let Some(ultima) = b.ultima_mensagem() {
+                let _ = b.definir_estado("lacuna_desde", &ultima.to_string());
+            }
+            b
+        }
+        Err(e) => return Err(e),
+    };
     // Uma busca de mensagens antigas interrompida pelo fechamento não continua sozinha.
     let _ = banco.remover_estado("busca_antigas");
     let (tx_audio, rx_audio) = mpsc::channel(500);
@@ -153,6 +199,33 @@ async fn principal() -> Result<()> {
         ajuste: ajuste.clone(),
     });
 
+    // Uma cópia do banco por dia (na abertura e a cada 6 horas confere se já tem a de hoje).
+    {
+        let a = app.clone();
+        tokio::spawn(async move {
+            loop {
+                let b = a.clone();
+                match tokio::task::spawn_blocking(move || b.banco.copia_do_dia(&b.pasta)).await {
+                    Ok(Err(e)) => warn!("Cópia do banco falhou: {e:#}"),
+                    Err(e) => warn!("Cópia do banco falhou: {e}"),
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
+    // Buraco no histórico (depois de restaurar uma cópia): confere a cada 5 minutos.
+    {
+        let a = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+                if a.banco.estado("lacuna_desde").is_some() {
+                    painel::preencher(&a).await;
+                }
+            }
+        });
+    }
     tokio::spawn(painel::rodar(app.clone()));
     tokio::spawn(transcricao::rodar(app.clone(), rx_audio));
     // Abre a IA local (Ollama) junto com o assistente, se ainda não estiver aberta.
@@ -178,8 +251,14 @@ async fn principal() -> Result<()> {
                 *g = None;
             }
             if pasta.join("apagar-sessao.marca").exists() {
-                apagar_sessao(&pasta);
-                info!("Sessão apagada; um novo QR Code será gerado");
+                if apagar_sessao(&pasta) {
+                    info!("Sessão apagada; um novo QR Code será gerado");
+                } else {
+                    // A conexão antiga ainda segura o arquivo: sem reiniciar, o assistente
+                    // tentaria entrar com a sessão desvinculada para sempre (erro 401).
+                    warn!("A sessão desvinculada ainda está aberta; reiniciando o assistente para gerar um QR Code novo");
+                    reiniciar_e_sair();
+                }
             }
             app.alterar_estado(|e| {
                 e.conectado = false;

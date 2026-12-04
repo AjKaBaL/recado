@@ -39,23 +39,29 @@ pub fn detectar() -> Computador {
     }
 }
 
-/// Regras simples, pensando em quem não tem placa de vídeo:
-/// - 16 GB (o Windows mostra ~15,x) ou placa de 8 GB → modelo completo (qwen3, 8b);
-/// - 12 GB ou placa de 4 GB → qwen3:4b;
+/// Regras simples, pensando em responder rápido:
+/// - placa de vídeo de 8 GB ou mais → modelo completo (qwen3, 8b);
+/// - placa de 4 GB, ou 12 GB de memória → qwen3:4b;
 /// - menos → qwen3:1.7b (mais simples, mas roda).
 pub fn recomendar(c: &Computador) -> Ajuste {
     let ram = c.ram_gb;
-    let modelo_ia = if ram >= 14.0 || c.vram_gb >= 8.0 {
+    // O que manda na velocidade é a IA caber INTEIRA na placa de vídeo. O modelo
+    // completo (8b, ~5 GB) numa placa de 4 GB roda 2/3 no processador: um passo levava
+    // minutos. O 4b (~2,5 GB) cabe numa placa de 4 GB e responde em segundos.
+    let modelo_ia = if c.vram_gb >= 8.0 {
         "qwen3"
-    } else if ram >= 10.0 || (c.vram_gb >= 4.0 && ram >= 7.0) {
-        "qwen3:4b"
+    } else if c.vram_gb >= 3.5 || ram >= 10.0 {
+        // A versão "instruct" responde direto (a "qwen3:4b" pensa em voz alta, em inglês).
+        "qwen3:4b-instruct"
     } else {
         "qwen3:1.7b"
     };
     Ajuste {
         modelo_ia: modelo_ia.into(),
-        // "Pensar" deixa a análise mais precisa, mas é lento em PC fraco.
-        pensar: ram >= 14.0,
+        // "Pensar" deixa a análise mais precisa, mas gera milhares de palavras escondidas
+        // antes de responder: só vale com a IA inteira na placa de vídeo (8 GB ou mais).
+        // Com placa de 4 GB a maior parte roda no processador e um pedido levava 15 min.
+        pensar: c.vram_gb >= 8.0,
         contexto: if ram >= 10.0 { 8192 } else { 4096 },
         modelo_audio: if ram >= 10.0 { "small" } else { "base" }.into(),
         threads_audio: ((c.nucleos / 2) as u32).clamp(2, 8),
@@ -127,14 +133,17 @@ mod testes {
 
     #[test]
     fn escolhe_o_modelo_pelo_computador() {
-        assert_eq!(recomendar(&pc(15.7, 4.0)).modelo_ia, "qwen3"); // este notebook
-        assert_eq!(recomendar(&pc(31.8, 0.0)).modelo_ia, "qwen3");
-        assert_eq!(recomendar(&pc(11.7, 0.0)).modelo_ia, "qwen3:4b");
+        assert_eq!(recomendar(&pc(15.7, 4.0)).modelo_ia, "qwen3:4b-instruct"); // este notebook: cabe na placa
+        assert_eq!(recomendar(&pc(31.8, 12.0)).modelo_ia, "qwen3");
+        assert_eq!(recomendar(&pc(31.8, 0.0)).modelo_ia, "qwen3:4b-instruct");
+        assert_eq!(recomendar(&pc(11.7, 0.0)).modelo_ia, "qwen3:4b-instruct");
         assert_eq!(recomendar(&pc(7.8, 0.0)).modelo_ia, "qwen3:1.7b");
-        assert_eq!(recomendar(&pc(7.8, 4.0)).modelo_ia, "qwen3:4b");
+        assert_eq!(recomendar(&pc(7.8, 4.0)).modelo_ia, "qwen3:4b-instruct");
         let fraco = recomendar(&pc(7.8, 0.0));
         assert!(!fraco.pensar);
         assert_eq!((fraco.contexto, fraco.modelo_audio.as_str()), (4096, "base"));
         assert_eq!(recomendar(&pc(15.7, 4.0)).threads_audio, 4);
+        assert!(!recomendar(&pc(15.7, 4.0)).pensar); // este notebook: sem "pensar"
+        assert!(recomendar(&pc(31.8, 12.0)).pensar);
     }
 }

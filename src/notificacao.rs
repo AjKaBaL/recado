@@ -111,6 +111,35 @@ pub async fn enviar(app: &App, texto: &str) -> Result<()> {
     Ok(())
 }
 
+/// Manda de volta ao usuário um arquivo guardado (pelo segundo número, se ligado).
+pub async fn enviar_documento(app: &App, proto: &[u8]) -> Result<()> {
+    if !app.envio_habilitado() {
+        bail!("envio pelo WhatsApp ainda não foi ativado");
+    }
+    let Some(destino) = app.banco.estado("chat_proprio") else {
+        bail!("conversa própria não validada");
+    };
+    let Some(con) = app.conexao() else {
+        bail!("sem conexão com o WhatsApp");
+    };
+    if app.segundo_ligado()
+        && let Some(seg) = app.segundo()
+    {
+        match seg.enviar_documento_ao_dono(&con, proto).await {
+            Ok(id) => {
+                app.banco.registrar_enviada(&id, agora())?;
+                return Ok(());
+            }
+            Err(e) => warn!("{e:#} — enviando pelo caminho normal"),
+        }
+    }
+    let id = con
+        .enviar_documento_ao_usuario(&destino, app.grupo_escolhido().as_deref(), proto)
+        .await?;
+    app.banco.registrar_enviada(&id, agora())?;
+    Ok(())
+}
+
 fn adiar(app: &App, texto: &str) {
     let mut fila: Vec<String> = app
         .banco

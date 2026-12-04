@@ -25,14 +25,23 @@ pub fn situacao_download() -> Option<String> {
     BAIXANDO.lock().ok().and_then(|g| g.clone())
 }
 
-/// O Ollama está aberto (mesmo que o modelo ainda não exista)?
-fn servidor_no_ar(url: &str) -> bool {
-    ureq::get(format!("{}/api/tags", url.trim_end_matches('/')))
+/// Pergunta ao Ollama quais modelos ele tem. `None` = Ollama fechado (ou não respondeu
+/// em 20 s); `Some(true/false)` = aberto, com ou sem o modelo. A espera é longa porque
+/// o Ollama demora a responder quando está ocupado gerando uma resposta.
+fn modelo_instalado(url: &str, modelo: &str) -> Option<bool> {
+    let mut r = ureq::get(format!("{}/api/tags", url.trim_end_matches('/')))
         .config()
-        .timeout_global(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .call()
-        .is_ok()
+        .ok()?;
+    let v: serde_json::Value = r.body_mut().read_json().ok()?;
+    Some(v["models"].as_array().is_some_and(|ms| {
+        ms.iter().any(|m| {
+            let n = m["name"].as_str().unwrap_or("");
+            n == modelo || n == format!("{modelo}:latest")
+        })
+    }))
 }
 
 /// O Ollama está aberto mas o modelo escolhido não está instalado: baixa
@@ -106,21 +115,42 @@ fn responde(app: &App) -> bool {
 
 /// Garante que a IA está pronta: se não estiver, abre o Ollama e espera até
 /// `espera` (o modelo também precisa existir). Bloqueia; use em `spawn_blocking`.
+/// Roda uma chamada à IA; se o Ollama tiver fechado ou caído no meio, abre de novo
+/// e tenta mais uma vez (em vez de devolver erro ao usuário).
+pub fn com_reabertura<T>(app: &App, f: impl Fn() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    match f() {
+        Err(e) if caiu(&e.to_string()) => {
+            warn!("A IA local fechou no meio do pedido; abrindo de novo e repetindo");
+            if garantir(app, Duration::from_secs(120)) { f() } else { Err(e) }
+        }
+        r => r,
+    }
+}
+
+/// Erro de "não tem ninguém escutando" (Ollama fechado), diferente de "demorou demais".
+fn caiu(erro: &str) -> bool {
+    let e = erro.to_lowercase();
+    ["10061", "recusou", "recusaram", "refused", "connection reset", "10054", "forçado a cancelar"].iter().any(|x| e.contains(x))
+}
+
 pub fn garantir(app: &App, espera: Duration) -> bool {
     if !app.cfg.ia.ativada {
         return false;
     }
-    if responde(app) {
-        app.ia_disponivel.store(true, Ordering::Relaxed);
-        return true;
-    }
-    if servidor_no_ar(&app.cfg.ia.url_ollama) {
-        // Aberto, mas sem o modelo: baixa (só no Ollama deste computador).
-        app.ia_disponivel.store(false, Ordering::Relaxed);
-        if url_local(&app.cfg.ia.url_ollama) {
-            baixar_modelo(app);
+    match modelo_instalado(&app.cfg.ia.url_ollama, &app.cfg.ia.modelo) {
+        Some(true) => {
+            app.ia_disponivel.store(true, Ordering::Relaxed);
+            return true;
         }
-        return false;
+        Some(false) => {
+            // Aberto, mas sem o modelo: baixa (só no Ollama deste computador).
+            app.ia_disponivel.store(false, Ordering::Relaxed);
+            if url_local(&app.cfg.ia.url_ollama) {
+                baixar_modelo(app);
+            }
+            return false;
+        }
+        None => {}
     }
     if !url_local(&app.cfg.ia.url_ollama) {
         app.ia_disponivel.store(false, Ordering::Relaxed);
@@ -164,14 +194,17 @@ pub fn garantir(app: &App, espera: Duration) -> bool {
     let inicio = Instant::now();
     while inicio.elapsed() < espera {
         std::thread::sleep(Duration::from_secs(2));
-        if responde(app) {
-            app.ia_disponivel.store(true, Ordering::Relaxed);
-            info!("IA local pronta ({} s)", inicio.elapsed().as_secs());
-            return true;
-        }
-        if servidor_no_ar(&app.cfg.ia.url_ollama) {
-            baixar_modelo(app);
-            return false;
+        match modelo_instalado(&app.cfg.ia.url_ollama, &app.cfg.ia.modelo) {
+            Some(true) => {
+                app.ia_disponivel.store(true, Ordering::Relaxed);
+                info!("IA local pronta ({} s)", inicio.elapsed().as_secs());
+                return true;
+            }
+            Some(false) => {
+                baixar_modelo(app);
+                return false;
+            }
+            None => {}
         }
     }
     warn!("O Ollama não ficou pronto a tempo");
